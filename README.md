@@ -16,9 +16,9 @@ A Lovelace custom card inspired by the classic Pi-hole dashboard tiles. The more
   - Main tile tap opens the main entity
   - Footer tap opens the sub entity when configured, otherwise the main entity
 - Per-tile long-press navigation with Pi-hole-aware defaults
-  - Each tile can open its own URL on hold
-  - Relative tile URLs are resolved from the configured Pi-hole URL
-  - When a tile URL is blank, holding falls back to the main Pi-hole URL
+  - Each tile can open its own HTTP(S) URL on hold
+  - Relative tile URLs require an HTTP(S) Pi-hole base URL, including the admin path
+  - A blank tile URL uses the configured Pi-hole base URL
 - Optional footer sub-entity state display
 - Unit overrides for both the main value and footer value
 - Built-in visual editor
@@ -55,34 +55,50 @@ Card-wide options:
 - Pi-hole URL used as the base for tile URLs and long press
 - Status switch entity
 
-## Example
+## Pi-hole v6 example
+
+Replace the example entity IDs with the ones created by your Home Assistant
+Pi-hole integration. A footer `sub_entity` is optional and can point to any
+existing HA entity, such as one you created to track queries over the last 24 hours.
 
 ```yaml
 type: custom:pi-hole-slim-card
 title: Pi-hole
 pi_hole_url: http://pi.hole/admin
-status_switch: switch.pi_hole_status
+status_switch: switch.pi_hole
 size: large
 sub_entity_size: medium
 sections:
   - key: total_queries
-    entity: sensor.pihole_dns_queries_today
+    entity: sensor.pi_hole_dns_queries
     unit: queries
-    sub_entity: sensor.pihole_dns_queries_last_24h
     url: /queries
   - key: blocked_queries
-    entity: sensor.pihole_ads_blocked_today
+    entity: sensor.pi_hole_ads_blocked
     unit: ads
     url: /queries?upstream=blocklist
   - key: percentage_blocked
-    entity: sensor.pihole_ads_percentage_blocked_today
+    entity: sensor.pi_hole_ads_percentage_blocked
     url: /queries?upstream=blocklist
   - key: total_domains
-    entity: sensor.pihole_domains_blocked
+    entity: sensor.pi_hole_domains_blocked
     unit: domains
     url: /groups-domains
 ```
 
 With `pi_hole_url: http://192.168.50.2:1080/admin`, a tile URL like `/queries?upstream=blocklist` automatically opens `http://192.168.50.2:1080/admin/queries?upstream=blocklist`.
+
+### Pi-hole v5
+
+Select the **DNS queries today**, **Ads blocked today**, **Ads percentage blocked
+today**, and **Domains blocked** entities from your integration. Set the tile
+URLs to the PHP routes used by the v5 admin interface.
+
+| Widget | Tile URL |
+| --- | --- |
+| Total Queries | `/queries.php` |
+| Queries Blocked | `/queries.php?type=blocked` |
+| Percentage Blocked | `/queries.php?type=blocked` |
+| Domains on Lists | `/groups-domains.php` |
 
 *Full disclaimer: This was fully vibe coded by GPT 5.4 Codex. However, I personally use this card and I am happy with it, so I decided to post in case it could help anyone else.*

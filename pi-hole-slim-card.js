@@ -88,7 +88,7 @@ function normalizeConfig(config) {
     type: "custom:pi-hole-slim-card",
     title: config?.title ?? "",
     pi_hole_url: config?.pi_hole_url ?? "",
-    status_switch: config?.status_switch ?? "",
+    status_switch: String(config?.status_switch ?? "").trim(),
     transparent_background: Boolean(config?.transparent_background),
     size: config?.size === "compact" ? "compact" : "large",
     sub_entity_size: ["medium", "large"].includes(config?.sub_entity_size) ? config.sub_entity_size : "small",
@@ -96,9 +96,9 @@ function normalizeConfig(config) {
       const provided = providedSections.find((section) => section?.key === definition.key) || {};
       return {
         key: definition.key,
-        entity: provided.entity || "",
+        entity: String(provided.entity ?? "").trim(),
         unit: provided.unit || "",
-        sub_entity: provided.sub_entity || "",
+        sub_entity: String(provided.sub_entity ?? "").trim(),
         sub_unit: provided.sub_unit || "",
         name: provided.name || definition.label,
         icon: provided.icon || definition.defaultIcon,
@@ -113,6 +113,7 @@ class PiHoleSlimCard extends HTMLElement {
     super();
     this.attachShadow({ mode: "open" });
     this._tileElements = new Map();
+    this._actionButtons = new WeakSet();
     this._rendered = false;
   }
 
@@ -126,29 +127,23 @@ class PiHoleSlimCard extends HTMLElement {
 
   setConfig(config) {
     this._config = normalizeConfig(config);
-    this._render();
+    this._renderConfig();
+    this._updateStates();
+    if (this.isConnected) this._bindActionHandlers();
   }
 
   set hass(hass) {
+    const previousHass = this._hass;
     this._hass = hass;
-    this._render();
+    this._updateStates(previousHass);
   }
 
   connectedCallback() {
-    this._render();
+    if (this._config) this._bindActionHandlers();
   }
 
   getCardSize() {
     return 2;
-  }
-
-  _getSectionConfig(key) {
-    return this._config?.sections?.find((section) => section.key === key);
-  }
-
-  _getStateObject(entityId) {
-    if (!entityId || !this._hass) return undefined;
-    return this._hass.states?.[entityId];
   }
 
   _formatNumber(value, options = {}) {
@@ -168,7 +163,7 @@ class PiHoleSlimCard extends HTMLElement {
     const unit = unitOverride || stateObj.attributes?.unit_of_measurement || "";
 
     if (!Number.isFinite(numericValue)) {
-      return String(raw);
+      return this._hass?.formatEntityState?.(stateObj) ?? String(raw);
     }
 
     if (definition.key === "percentage_blocked") {
@@ -198,7 +193,7 @@ class PiHoleSlimCard extends HTMLElement {
     const unit = unitOverride || stateObj.attributes?.unit_of_measurement || "";
 
     if (!Number.isFinite(numericValue)) {
-      return String(raw);
+      return this._hass?.formatEntityState?.(stateObj) ?? String(raw);
     }
 
     const formatted = this._formatNumber(numericValue, {
@@ -206,28 +201,6 @@ class PiHoleSlimCard extends HTMLElement {
     });
 
     return `${formatted}${unit ? ` ${unit}` : ""}`;
-  }
-
-  _getFooterText(sectionConfig, stateObj) {
-    if (!sectionConfig?.entity) return "Choose an entity";
-
-    const subEntityId = String(sectionConfig?.sub_entity || "").trim();
-    if (subEntityId) {
-      const subStateObj = this._getStateObject(subEntityId);
-      const subValue = this._formatFooterStateValue(subStateObj, sectionConfig?.sub_unit);
-      if (subValue) return subValue;
-    }
-
-    return "Tap for details";
-  }
-
-  _escapeHtml(value) {
-    return String(value ?? "")
-      .replaceAll("&", "&amp;")
-      .replaceAll("<", "&lt;")
-      .replaceAll(">", "&gt;")
-      .replaceAll('"', "&quot;")
-      .replaceAll("'", "&#39;");
   }
 
   _openMoreInfo(entityId) {
@@ -241,70 +214,50 @@ class PiHoleSlimCard extends HTMLElement {
     );
   }
 
-  _openExternalUrl(url) {
-    if (!url) return;
-    window.open(url, "_blank", "noopener");
-  }
-
   _resolveSectionUrl(sectionConfig) {
     const baseUrl = String(this._config?.pi_hole_url || "").trim();
     const configuredUrl = String(sectionConfig?.url || "").trim();
-
-    if (!configuredUrl) return "";
-    if (!baseUrl) return configuredUrl;
+    if (/[\t\r\n\\]/.test(configuredUrl) || configuredUrl.startsWith("//")) return "";
 
     try {
-      const normalizedBase = `${baseUrl.replace(/\/+$/, "")}/`;
-      const normalizedRelativePath = configuredUrl.replace(/^\/+/, "");
-      return new URL(normalizedRelativePath, normalizedBase).toString();
-    } catch (_error) {
-      const normalizedBase = baseUrl.replace(/\/+$/, "");
-      const normalizedPath = configuredUrl.replace(/^\/+/, "");
-      return normalizedPath ? `${normalizedBase}/${normalizedPath}` : normalizedBase;
+      if (/^https?:\/\//i.test(configuredUrl)) return new URL(configuredUrl).href;
+      if (!/^https?:\/\//i.test(baseUrl) || /[\t\r\n\\]/.test(baseUrl)) return "";
+
+      const base = new URL(baseUrl);
+      if (!configuredUrl) return base.href;
+
+      base.pathname = `${base.pathname.replace(/\/+$/, "")}/`;
+      base.search = "";
+      base.hash = "";
+      const resolved = new URL(configuredUrl.replace(/^\//, ""), base);
+      return resolved.protocol === base.protocol && resolved.origin === base.origin ? resolved.href : "";
+    } catch {
+      return "";
     }
   }
 
-  _isDimmedByStatus() {
-    const statusEntityId = String(this._config?.status_switch || "").trim();
-    if (!statusEntityId) return false;
+  _bindActionHandlers() {
+    const buttons = Array.from(this._tileElements.values())
+      .flatMap(({ mainButton, footerButton }) => [mainButton, footerButton])
+      .filter((button) => button.dataset.holdUrl || this._actionButtons.has(button));
+    if (!buttons.length) return;
 
-    const statusState = this._getStateObject(statusEntityId)?.state;
-    return statusState === "off" || statusState === "unavailable";
-  }
-
-  _getActionHandler() {
-    let actionHandler = document.body.querySelector("action-handler");
-
-    if (!actionHandler) {
-      actionHandler = document.createElement("action-handler");
-      document.body.appendChild(actionHandler);
-    }
-
-    return actionHandler;
-  }
-
-  _handleAction(element, action) {
-    if (!element || !action) return;
-
-    if (action === "hold") {
-      const url = element.dataset.holdUrl?.trim();
-      if (url) {
-        this._openExternalUrl(url);
-      }
+    const tag = "action-handler";
+    if (!customElements.get(tag)) {
+      this._actionHandlerReady ??= customElements.whenDefined(tag).then(() => {
+        if (this.isConnected) this._bindActionHandlers();
+      });
       return;
     }
 
-    if (action === "tap") {
-      const entityId = element.dataset.entity;
-      this._openMoreInfo(entityId);
-    }
-  }
+    let handler = document.body.querySelector(tag);
+    if (!handler) handler = document.body.appendChild(document.createElement(tag));
+    if (typeof handler.bind !== "function") return;
 
-  _bindActionHandler(element) {
-    this._getActionHandler().bind(element, {
-      hasHold: Boolean(element.dataset.holdUrl?.trim()),
-      hasDoubleClick: false,
-    });
+    for (const button of buttons) {
+      handler.bind(button, { hasHold: Boolean(button.dataset.holdUrl), hasDoubleClick: false });
+      this._actionButtons.add(button);
+    }
   }
 
   _createSectionElement(definition) {
@@ -329,14 +282,32 @@ class PiHoleSlimCard extends HTMLElement {
     const mainButton = root.querySelector(".tile__main");
     const footerButton = root.querySelector(".tile__footer");
 
-    [mainButton, footerButton].forEach((element) => {
-      this._bindActionHandler(element);
-      element.addEventListener("action", (event) => {
+    for (const button of [mainButton, footerButton]) {
+      button.addEventListener("keydown", (event) => {
+        // Let the button synthesize a click without running HA's pointer hold handler.
+        if (event.key === "Enter" || event.key === " ") event.stopImmediatePropagation();
+      }, true);
+      button.addEventListener("click", (event) => {
+        if (event.detail !== 0 && this._actionButtons.has(button)) return;
+        event.stopImmediatePropagation();
+        this._openMoreInfo(button.dataset.entity);
+      }, true);
+      button.addEventListener("action", (event) => {
         event.stopPropagation();
-        this._handleAction(element, event.detail?.action);
+        if (button.disabled) return;
+        if (event.detail?.action === "tap") {
+          this._openMoreInfo(button.dataset.entity);
+        } else if (event.detail?.action === "hold" && button.dataset.holdUrl) {
+          window.open(button.dataset.holdUrl, "_blank", "noopener");
+        }
       });
-      element.addEventListener("contextmenu", (event) => event.preventDefault());
-    });
+    }
+
+    const accent = ACCENT_STYLES[definition.accent];
+    root.style.setProperty("--tile-bg", accent.bg);
+    root.style.setProperty("--tile-bg-end", accent.bgEnd);
+    root.style.setProperty("--tile-footer", accent.footer);
+    root.style.setProperty("--tile-shadow", accent.shadow);
 
     this._tileElements.set(definition.key, {
       root,
@@ -351,49 +322,33 @@ class PiHoleSlimCard extends HTMLElement {
     return root;
   }
 
-  _updateSectionElement(definition) {
-    const sectionConfig = this._getSectionConfig(definition.key) || {};
-    const stateObj = this._getStateObject(sectionConfig.entity);
-    const accent = ACCENT_STYLES[definition.accent];
-    const value = this._formatStateValue(definition, stateObj, sectionConfig.unit);
-    const footerText = this._getFooterText(sectionConfig, stateObj);
-    const label = sectionConfig.name || definition.label;
-    const icon = sectionConfig.icon || definition.defaultIcon;
-    const disabled = !sectionConfig.entity;
-    const footerEntity = sectionConfig.sub_entity || sectionConfig.entity;
-    const sectionUrl = this._resolveSectionUrl(sectionConfig);
-    const elements = this._tileElements.get(definition.key);
-    if (!elements) return;
-
-    elements.root.className = `tile tile--${definition.accent}${disabled ? " tile--disabled" : ""}`;
-    elements.root.style.setProperty("--tile-bg", accent.bg);
-    elements.root.style.setProperty("--tile-bg-end", accent.bgEnd);
-    elements.root.style.setProperty("--tile-footer", accent.footer);
-    elements.root.style.setProperty("--tile-shadow", accent.shadow);
-
-    if (elements.label.textContent !== label) {
-      elements.label.textContent = label;
-    }
-    if (elements.value.textContent !== value) {
-      elements.value.textContent = value;
-    }
-    if (elements.footerText.textContent !== footerText) {
-      elements.footerText.textContent = footerText;
-    }
-    if (elements.icon.getAttribute("icon") !== icon) {
-      elements.icon.setAttribute("icon", icon);
+  _updateStates(previousHass) {
+    if (!this._rendered) return;
+    const states = this._hass?.states;
+    const previousStates = previousHass?.states;
+    const languageChanged = previousHass?.language !== this._hass?.language;
+    const statusEntity = this._config.status_switch;
+    const status = states?.[statusEntity]?.state;
+    if (!previousHass || status !== previousStates?.[statusEntity]?.state) {
+      this._cardElement.classList.toggle("card--status-dimmed", status === "off" || status === "unavailable");
     }
 
-    const holdUrl = sectionUrl || this._config?.pi_hole_url || "";
-    elements.mainButton.dataset.entity = sectionConfig.entity || "";
-    elements.footerButton.dataset.entity = footerEntity || "";
-    elements.mainButton.dataset.holdUrl = holdUrl;
-    elements.footerButton.dataset.holdUrl = holdUrl;
-    elements.mainButton.disabled = disabled;
-    elements.footerButton.disabled = disabled;
+    this._config.sections.forEach((section, index) => {
+      const elements = this._tileElements.get(section.key);
+      const state = states?.[section.entity];
+      if (!previousHass || languageChanged || state !== previousStates?.[section.entity]) {
+        const value = this._formatStateValue(SECTION_DEFINITIONS[index], state, section.unit);
+        if (elements.value.textContent !== value) elements.value.textContent = value;
+      }
 
-    this._bindActionHandler(elements.mainButton);
-    this._bindActionHandler(elements.footerButton);
+      const subState = states?.[section.sub_entity];
+      if (!previousHass || languageChanged || subState !== previousStates?.[section.sub_entity]) {
+        const footerText = section.entity
+          ? this._formatFooterStateValue(subState, section.sub_unit) || "Tap for details"
+          : "Choose an entity";
+        if (elements.footerText.textContent !== footerText) elements.footerText.textContent = footerText;
+      }
+    });
   }
 
   _renderStructure() {
@@ -415,6 +370,13 @@ class PiHoleSlimCard extends HTMLElement {
           overflow: hidden;
           border-radius: 22px;
           background: var(--pi-hole-slim-card-background, var(--ha-card-background, var(--card-background-color, #111827)));
+        }
+
+        ha-card.transparent {
+          background: transparent;
+          backdrop-filter: none;
+          -webkit-backdrop-filter: none;
+          box-shadow: none;
         }
 
         .card {
@@ -439,7 +401,7 @@ class PiHoleSlimCard extends HTMLElement {
         .grid {
           display: grid;
           gap: 14px;
-          grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+          grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
         }
 
         .tile {
@@ -519,6 +481,7 @@ class PiHoleSlimCard extends HTMLElement {
           font-weight: 900;
           letter-spacing: -0.04em;
           text-wrap: balance;
+          overflow-wrap: anywhere;
         }
 
         .tile__icon {
@@ -618,7 +581,7 @@ class PiHoleSlimCard extends HTMLElement {
 
           .grid {
             gap: 12px;
-            grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr));
           }
 
           .tile {
@@ -659,33 +622,30 @@ class PiHoleSlimCard extends HTMLElement {
     this._rendered = true;
   }
 
-  _render() {
-    if (!this.shadowRoot || !this._config) return;
-
+  _renderConfig() {
     this._renderStructure();
 
-    const title = this._config.title?.trim();
+    const title = String(this._config.title).trim();
     const sizeClass = this._config.size === "compact" ? "card--compact" : "card--large";
-    const isDimmed = this._isDimmedByStatus();
-    const subEntitySize = this._config.sub_entity_size || "small";
-    const cardBackground = this._config.transparent_background
-      ? "rgba(0, 0, 0, 0)"
-      : "var(--ha-card-background, var(--card-background-color, #111827))";
-    const cardBackdropFilter = this._config.transparent_background ? "none" : "";
-    const cardBoxShadow = this._config.transparent_background ? "none" : "";
-    this._haCard?.style.setProperty("background", cardBackground);
-    this._haCard?.style.setProperty("backdrop-filter", cardBackdropFilter);
-    this._haCard?.style.setProperty("-webkit-backdrop-filter", cardBackdropFilter);
-    this._haCard.style.backdropFilter = cardBackdropFilter;
-    this._haCard.style.webkitBackdropFilter = cardBackdropFilter;
-    this._haCard?.style.setProperty("box-shadow", cardBoxShadow);
-    this._cardElement.className = `card ${sizeClass}${isDimmed ? " card--status-dimmed" : ""} card--sub-entity-${this._escapeHtml(subEntitySize)}`;
+    this._haCard.classList.toggle("transparent", this._config.transparent_background);
+    this._cardElement.className = `card ${sizeClass} card--sub-entity-${this._config.sub_entity_size}`;
     this._titleElement.hidden = !title;
-    if (this._titleElement.textContent !== title) {
-      this._titleElement.textContent = title;
-    }
+    this._titleElement.textContent = title;
 
-    SECTION_DEFINITIONS.forEach((definition) => this._updateSectionElement(definition));
+    for (const section of this._config.sections) {
+      const elements = this._tileElements.get(section.key);
+      const disabled = !section.entity;
+      const holdUrl = disabled ? "" : this._resolveSectionUrl(section);
+      elements.root.classList.toggle("tile--disabled", disabled);
+      elements.label.textContent = section.name;
+      elements.icon.setAttribute("icon", section.icon);
+      elements.mainButton.dataset.entity = section.entity;
+      elements.footerButton.dataset.entity = section.sub_entity || section.entity;
+      for (const button of [elements.mainButton, elements.footerButton]) {
+        button.dataset.holdUrl = holdUrl;
+        button.disabled = disabled;
+      }
+    }
   }
 }
 
